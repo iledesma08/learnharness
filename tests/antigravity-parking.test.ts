@@ -22,6 +22,7 @@ import {
 	antigravityIdleTimeoutMs,
 	getActiveAntigravityProcessCount,
 	getParkedAntigravityProcessCount,
+	shutdownAntigravityProcessesSync,
 } from "../src/agent/antigravity/live-processes.ts";
 import { discoverAntigravityModels } from "../src/agent/antigravity/models-discovery.ts";
 import { antigravityTokenFilePath, ensureAntigravityProfile } from "../src/agent/antigravity/profile.ts";
@@ -61,13 +62,11 @@ function makeTempRoot(t: TestContext, prefix = "lh-agy-park-test-"): string {
 	return dir;
 }
 
-function fakeRuntime(version = "1.5.2"): ResolvedAntigravityRuntime {
+function fakeRuntime(version = "1.5.13"): ResolvedAntigravityRuntime {
 	return {
 		source: "managed",
-		kind: "acp-server",
 		executablePath: FAKE_ACP,
-		harnessPath: "/tmp/localharness_external",
-		args: [],
+		args: ["acp"],
 		version,
 	};
 }
@@ -749,9 +748,9 @@ test("stream and model discovery suppress run_workflow so no SKILL.md files are 
 	});
 	const sessRec1 = JSON.parse(
 		fs.readFileSync(path.join(profileDir, "antigravity-acp", "last-session-new.json"), "utf8"),
-	) as { sessionNewParams: { _meta: { antigravity: { disabledTools: string[] } } } };
-	assert.ok(sessRec1.sessionNewParams._meta.antigravity.disabledTools.includes("run_workflow"));
-	assert.ok(sessRec1.sessionNewParams._meta.antigravity.disabledTools.includes("search_web"));
+	) as { sessionNewParams: { _meta: { disableBuiltInTools?: boolean; antigravity?: { disabledTools?: string[] } } } };
+	assert.equal(sessRec1.sessionNewParams._meta.disableBuiltInTools, true);
+	assert.equal(sessRec1.sessionNewParams._meta.antigravity?.disabledTools, undefined);
 	assert.equal(fs.existsSync(path.join(spawns[0]!.cwd, "skills", "system", "run-workflow", "SKILL.md")), false);
 
 	// Check stream temp workspace while active/parked contains no SKILL.md.
@@ -857,11 +856,9 @@ const streamFn = createAntigravityStream({
 	isSignedIn: () => true,
 	resolveRuntime: () => ({
 		source: "managed",
-		kind: "acp-server",
 		executablePath: ${JSON.stringify(FAKE_ACP)},
-		harnessPath: "/tmp/localharness_external",
-		args: [],
-		version: "1.5.2",
+		args: ["acp"],
+		version: "1.5.13",
 	}),
 	ensureProfile: () => ${JSON.stringify(profileDir)},
 	spawnProcess: (cmd, args, options) => {
@@ -875,6 +872,7 @@ const streamFn = createAntigravityStream({
 		LH_AUTH_FILE: ${JSON.stringify(authFile)},
 		FAKE_ACP_STREAM_MODE: "mcp-tool",
 		FAKE_ACP_TOOL_NAME: "ask_user_question",
+		FAKE_ACP_CREATE_SESSION_FILES: "1",
 	},
 });
 
@@ -944,6 +942,306 @@ setInterval(() => {}, 1000);
 	}
 	assert.equal(grandchildAlive, false, "parked ACP grandchild must exit when host receives SIGTERM");
 	await waitForDirRemoved(runDir);
+	const convDir = path.join(profileDir, "antigravity-acp", "conversations");
+	assert.deepEqual(fs.existsSync(convDir) ? fs.readdirSync(convDir) : [], []);
+});
+
+test("shutdownAntigravityProcessesSync invokes forceCleanupSync synchronously for parked and mid-teardown processes", async (t) => {
+	// 1) Parked process: synchronous SIGKILL + immediate session artifact & runDir cleanup
+	const root1 = makeTempRoot(t, "lh-agy-force-sync-parked-");
+	const { authFile: authFile1, profileDir: profileDir1 } = makeSignedInProfile(root1);
+	const spawns1: SpawnRecord[] = [];
+	const streamFn1 = createAntigravityStream({
+		isEnabled: () => true,
+		isSignedIn: () => true,
+		resolveRuntime: () => fakeRuntime(),
+		ensureProfile: () => profileDir1,
+		spawnProcess: spySpawner(spawns1, t),
+		env: {
+			...process.env,
+			LH_AUTH_FILE: authFile1,
+			FAKE_ACP_STREAM_MODE: "mcp-tool",
+			FAKE_ACP_TOOL_NAME: "ask_user_question",
+			FAKE_ACP_CREATE_SESSION_FILES: "1",
+		},
+	});
+
+	await collectEvents(
+		streamFn1(
+			testModel(),
+			normalizeContext({ messages: [{ role: "user", content: "park sync", timestamp: 1 }], tools: [ASK_USER_QUESTION_TOOL] }),
+			{ sessionId: "force-sync-parked" },
+		),
+	);
+	assert.equal(spawns1.length, 1);
+	assert.equal(getParkedAntigravityProcessCount(), 1);
+	assert.equal(getActiveAntigravityProcessCount(), 1);
+	const acpDir1 = path.join(profileDir1, "antigravity-acp");
+	assert.equal(fs.readdirSync(path.join(acpDir1, "conversations")).length, 1);
+	assert.equal(fs.readdirSync(path.join(acpDir1, "brain")).length, 1);
+	assert.equal(fs.readdirSync(path.join(acpDir1, "annotations")).length, 1);
+	assert.equal(fs.existsSync(spawns1[0]!.runDir), true);
+
+	shutdownAntigravityProcessesSync();
+
+	// Immediately after synchronous call returns, artifacts and runDir must already be removed.
+	assert.equal(getParkedAntigravityProcessCount(), 0);
+	assert.equal(getActiveAntigravityProcessCount(), 0);
+	assert.equal(fs.existsSync(spawns1[0]!.runDir), false);
+	assert.deepEqual(fs.readdirSync(path.join(acpDir1, "conversations")), []);
+	assert.deepEqual(fs.readdirSync(path.join(acpDir1, "brain")), []);
+	assert.deepEqual(fs.readdirSync(path.join(acpDir1, "annotations")), []);
+	await waitForExit(spawns1[0]!.child);
+	assert.equal(spawns1[0]!.child.signalCode, "SIGKILL");
+
+	// 2) Mid-teardown process: abort starts cleanupResources() with a long grace window;
+	// process stays registered until child exit & artifact removal so forceCleanupSync() still SIGKILLs & sweeps it!
+	const root2 = makeTempRoot(t, "lh-agy-force-sync-mid-");
+	const { authFile: authFile2, profileDir: profileDir2 } = makeSignedInProfile(root2);
+	const spawns2: SpawnRecord[] = [];
+	const abortCtrl = new AbortController();
+	const streamFn2 = createAntigravityStream({
+		isEnabled: () => true,
+		isSignedIn: () => true,
+		resolveRuntime: () => fakeRuntime(),
+		ensureProfile: () => profileDir2,
+		spawnProcess: spySpawner(spawns2, t),
+		cancelGraceMs: 5_000,
+		env: {
+			...process.env,
+			LH_AUTH_FILE: authFile2,
+			FAKE_ACP_STREAM_MODE: "hang-for-cancel",
+			FAKE_ACP_IGNORE_EOF: "1",
+			FAKE_ACP_CREATE_SESSION_FILES: "1",
+		},
+	});
+
+	const stream2 = streamFn2(
+		testModel(),
+		normalizeContext({ messages: [{ role: "user", content: "hang mid teardown", timestamp: 1 }], tools: [] }),
+		{ sessionId: "force-sync-mid-teardown", signal: abortCtrl.signal },
+	);
+	for await (const ev of stream2) {
+		if (ev.type === "thinking_delta") {
+			abortCtrl.abort();
+		}
+	}
+
+	assert.equal(spawns2.length, 1);
+	// Teardown is actively awaiting the 5s EOF grace period; process must remain tracked and alive.
+	assert.equal(getActiveAntigravityProcessCount(), 1);
+	assert.equal(spawns2[0]!.child.exitCode, null);
+	assert.equal(spawns2[0]!.child.signalCode, null);
+	const acpDir2 = path.join(profileDir2, "antigravity-acp");
+	assert.equal(fs.readdirSync(path.join(acpDir2, "conversations")).length, 1);
+	assert.equal(fs.existsSync(spawns2[0]!.runDir), true);
+
+	const beforeSyncMs = Date.now();
+	shutdownAntigravityProcessesSync();
+
+	assert.equal(getActiveAntigravityProcessCount(), 0);
+	assert.equal(fs.existsSync(spawns2[0]!.runDir), false);
+	assert.deepEqual(fs.readdirSync(path.join(acpDir2, "conversations")), []);
+	assert.deepEqual(fs.readdirSync(path.join(acpDir2, "brain")), []);
+	assert.deepEqual(fs.readdirSync(path.join(acpDir2, "annotations")), []);
+	await waitForExit(spawns2[0]!.child, 2_000);
+	assert.equal(spawns2[0]!.child.signalCode, "SIGKILL");
+	assert.ok(Date.now() - beforeSyncMs < 2_000, "forceCleanupSync must SIGKILL immediately instead of waiting for grace timer");
+});
+
+test("surviving child past post-SIGKILL timeout stays registered until shutdownAntigravityProcessesSync kills it", async (t) => {
+	const root = makeTempRoot(t, "lh-agy-surviving-child-");
+	const { authFile, profileDir } = makeSignedInProfile(root);
+	const killSignals: Array<NodeJS.Signals | number | undefined> = [];
+	let spawnedChild: ChildProcess | null = null;
+	let spawnedRunDir = "";
+	let origKill: ChildProcess["kill"] | null = null;
+
+	const abortCtrl = new AbortController();
+	const streamFn = createAntigravityStream({
+		isEnabled: () => true,
+		isSignedIn: () => true,
+		resolveRuntime: () => fakeRuntime(),
+		ensureProfile: () => profileDir,
+		cancelGraceMs: 40,
+		spawnProcess: ((cmd: string, args: readonly string[], options: Parameters<typeof spawn>[2]) => {
+			const child = spawn(cmd, args, options);
+			spawnedChild = child;
+			spawnedRunDir = path.dirname(String(options?.cwd ?? ""));
+			const realKill = child.kill.bind(child);
+			origKill = realKill;
+			let ignoredFirstSigkill = false;
+			child.kill = ((signal?: NodeJS.Signals | number) => {
+				killSignals.push(signal);
+				if (signal === "SIGKILL" && !ignoredFirstSigkill) {
+					ignoredFirstSigkill = true;
+					return true;
+				}
+				return realKill(signal);
+			}) as ChildProcess["kill"];
+			t.after(() => {
+				if (child.exitCode === null && child.signalCode === null) {
+					realKill("SIGKILL");
+				}
+			});
+			return child;
+		}) as typeof spawn,
+		env: {
+			...process.env,
+			LH_AUTH_FILE: authFile,
+			FAKE_ACP_STREAM_MODE: "hang-for-cancel",
+			FAKE_ACP_IGNORE_EOF: "1",
+			FAKE_ACP_CREATE_SESSION_FILES: "1",
+		},
+	});
+
+	const stream = streamFn(
+		testModel(),
+		normalizeContext({ messages: [{ role: "user", content: "survive first sigkill", timestamp: 1 }], tools: [] }),
+		{ sessionId: "surviving-child-sigkill", signal: abortCtrl.signal },
+	);
+
+	for await (const ev of stream) {
+		if (ev.type === "thinking_delta") {
+			abortCtrl.abort();
+		}
+	}
+
+	assert.ok(spawnedChild !== null, "expected ACP child to be spawned");
+	const child = spawnedChild as ChildProcess;
+
+	// Wait for cleanupResources() -> client.close() to send the first SIGKILL, time out the
+	// 300ms reap window and 250ms stdout drain, and finish its finally block while child stays alive.
+	const deadline = Date.now() + 3_000;
+	while ((killSignals.filter((s) => s === "SIGKILL").length < 1 || !child.stdout?.destroyed) && Date.now() < deadline) {
+		await sleep(25);
+	}
+	await sleep(60);
+
+	assert.equal(killSignals.filter((s) => s === "SIGKILL").length, 1, "first SIGKILL should have been sent and ignored");
+	assert.equal(child.exitCode, null, "child should still be alive after ignored SIGKILL");
+	assert.equal(child.signalCode, null, "child should have no signalCode after ignored SIGKILL");
+	assert.equal(
+		getActiveAntigravityProcessCount(),
+		1,
+		"surviving child must remain registered in activeAntigravityProcesses past post-SIGKILL timeout",
+	);
+	assert.equal(fs.existsSync(spawnedRunDir), true, "runDir should remain until surviving child is terminated");
+
+	shutdownAntigravityProcessesSync();
+
+	assert.equal(
+		killSignals.filter((s) => s === "SIGKILL").length,
+		2,
+		"shutdownAntigravityProcessesSync must send SIGKILL to the surviving child",
+	);
+	assert.equal(getActiveAntigravityProcessCount(), 0);
+	assert.equal(fs.existsSync(spawnedRunDir), false);
+	const acpDir = path.join(profileDir, "antigravity-acp");
+	assert.deepEqual(fs.readdirSync(path.join(acpDir, "conversations")), []);
+	assert.deepEqual(fs.readdirSync(path.join(acpDir, "brain")), []);
+	assert.deepEqual(fs.readdirSync(path.join(acpDir, "annotations")), []);
+	await waitForExit(child, 2_000);
+	assert.equal(child.signalCode, "SIGKILL");
+	assert.ok(origKill !== null);
+});
+
+test("surviving child that exits after post-SIGKILL timeout completes cleanup and unregisters in onClose", async (t) => {
+	const root = makeTempRoot(t, "lh-agy-delayed-onclose-");
+	const { authFile, profileDir } = makeSignedInProfile(root);
+	const killSignals: Array<NodeJS.Signals | number | undefined> = [];
+	let spawnedChild: ChildProcess | null = null;
+	let spawnedRunDir = "";
+	let origKill: ChildProcess["kill"] | null = null;
+
+	const abortCtrl = new AbortController();
+	const streamFn = createAntigravityStream({
+		isEnabled: () => true,
+		isSignedIn: () => true,
+		resolveRuntime: () => fakeRuntime(),
+		ensureProfile: () => profileDir,
+		cancelGraceMs: 40,
+		spawnProcess: ((cmd: string, args: readonly string[], options: Parameters<typeof spawn>[2]) => {
+			const child = spawn(cmd, args, options);
+			spawnedChild = child;
+			spawnedRunDir = path.dirname(String(options?.cwd ?? ""));
+			const realKill = child.kill.bind(child);
+			origKill = realKill;
+			let ignoredFirstSigkill = false;
+			child.kill = ((signal?: NodeJS.Signals | number) => {
+				killSignals.push(signal);
+				if (signal === "SIGKILL" && !ignoredFirstSigkill) {
+					ignoredFirstSigkill = true;
+					return true;
+				}
+				return realKill(signal);
+			}) as ChildProcess["kill"];
+			t.after(() => {
+				if (child.exitCode === null && child.signalCode === null) {
+					realKill("SIGKILL");
+				}
+			});
+			return child;
+		}) as typeof spawn,
+		env: {
+			...process.env,
+			LH_AUTH_FILE: authFile,
+			FAKE_ACP_STREAM_MODE: "hang-for-cancel",
+			FAKE_ACP_IGNORE_EOF: "1",
+			FAKE_ACP_CREATE_SESSION_FILES: "1",
+		},
+	});
+
+	const stream = streamFn(
+		testModel(),
+		normalizeContext({ messages: [{ role: "user", content: "delayed exit after sigkill timeout", timestamp: 1 }], tools: [] }),
+		{ sessionId: "surviving-child-delayed-onclose", signal: abortCtrl.signal },
+	);
+
+	for await (const ev of stream) {
+		if (ev.type === "thinking_delta") {
+			abortCtrl.abort();
+		}
+	}
+
+	assert.ok(spawnedChild !== null, "expected ACP child to be spawned");
+	assert.ok(origKill !== null, "expected original kill handle");
+	const child = spawnedChild as ChildProcess;
+	const realKill = origKill as ChildProcess["kill"];
+
+	// Wait for cleanupResources() -> client.close() to send the first SIGKILL, time out past
+	// the reap window and stdout drain, and leave the surviving child registered.
+	const deadline = Date.now() + 3_000;
+	while ((killSignals.filter((s) => s === "SIGKILL").length < 1 || !child.stdout?.destroyed) && Date.now() < deadline) {
+		await sleep(25);
+	}
+	await sleep(60);
+
+	assert.equal(killSignals.filter((s) => s === "SIGKILL").length, 1);
+	assert.equal(getActiveAntigravityProcessCount(), 1, "surviving child stays registered before delayed exit");
+	assert.equal(fs.existsSync(spawnedRunDir), true);
+	const acpDir = path.join(profileDir, "antigravity-acp");
+	assert.equal(fs.readdirSync(path.join(acpDir, "conversations")).length, 1);
+
+	// Now terminate the child directly (bypassing shutdownAntigravityProcessesSync) so it emits exit/close late.
+	realKill("SIGKILL");
+	await waitForExit(child, 2_000);
+
+	const onCloseDeadline = Date.now() + 2_000;
+	while (getActiveAntigravityProcessCount() > 0 && Date.now() < onCloseDeadline) {
+		await sleep(15);
+	}
+
+	assert.equal(getActiveAntigravityProcessCount(), 0, "delayed onClose must unregister the process");
+	assert.equal(fs.existsSync(spawnedRunDir), false, "delayed onClose must remove runDir");
+	assert.deepEqual(fs.readdirSync(path.join(acpDir, "conversations")), []);
+	assert.deepEqual(fs.readdirSync(path.join(acpDir, "brain")), []);
+	assert.deepEqual(fs.readdirSync(path.join(acpDir, "annotations")), []);
+
+	// Calling shutdownAntigravityProcessesSync() must now see 0 remaining processes (no extra SIGKILL).
+	shutdownAntigravityProcessesSync();
+	assert.equal(killSignals.filter((s) => s === "SIGKILL").length, 1);
+	assert.equal(getActiveAntigravityProcessCount(), 0);
 });
 
 test("parked ACP process that cancels/times out or moves on past held MCP tool call unparks cleanly and replays learner answer", async (t) => {

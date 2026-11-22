@@ -31,6 +31,79 @@ for (let i = 0; i < argv.length; i++) {
 	}
 }
 
+if (argv.includes("--login")) {
+	if (!hasAcpSubcommand || !cliGeminiDir || cliAppDataDir !== "antigravity-acp") {
+		process.stderr.write("missing acp --login --gemini-dir/--app-data-dir flags\n");
+		process.exit(2);
+	}
+	const markerPath = path.join(cliGeminiDir, "antigravity-acp", "cache", "antigravity-keyring-unavailable");
+	if (!fs.existsSync(markerPath)) {
+		process.stderr.write("missing keyring unavailable marker\n");
+		process.exit(2);
+	}
+	if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== "1") {
+		process.stderr.write("missing AGY_CLI_DISABLE_AUTO_UPDATE=1\n");
+		process.exit(2);
+	}
+	if (process.env.DISPLAY || process.env.WAYLAND_DISPLAY || process.env.SSH_CONNECTION) {
+		process.stderr.write("DISPLAY/WAYLAND_DISPLAY/SSH_CONNECTION must be stripped for acp --login\n");
+		process.exit(2);
+	}
+	if (authMode === "auth-error") {
+		process.stderr.write("synthetic auth error\n");
+		process.exit(1);
+	}
+	if (authMode === "invalid-url") {
+		process.stdout.write("  https://evil.example.com/o/oauth2/auth?response_type=code&state=bad\n");
+		setTimeout(() => process.exit(1), 50);
+	} else {
+		const expectedState = process.env.FAKE_ACP_STATE ?? "fake-oauth-state-123";
+		const authUrl =
+			`https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test-client&code_challenge=abc&code_challenge_method=S256&prompt=consent&redirect_uri=${encodeURIComponent("https://antigravity.google/oauth-callback")}&response_type=code&scope=openid&state=${encodeURIComponent(expectedState)}`;
+		process.stdout.write(
+			`Open this link in a browser to log in with Google:\n\n  ${authUrl}\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n`,
+		);
+		let handled = false;
+		const loginRl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+		loginRl.once("line", (inputLine) => {
+			handled = true;
+			loginRl.close();
+			const trimmed = inputLine.trim();
+			if (!trimmed) {
+				process.stderr.write("empty auth code\n", () => process.exit(1));
+				return;
+			}
+			if (authMode === "subscription-required") {
+				process.stderr.write("SUBSCRIPTION_REQUIRED: account not eligible\n", () => process.exit(1));
+				return;
+			}
+			if (authMode === "access-denied") {
+				process.stderr.write("oauth error: access_denied\n", () => process.exit(1));
+				return;
+			}
+			const appDir = path.join(cliGeminiDir, cliAppDataDir);
+			const cacheDir = path.join(appDir, "cache");
+			fs.mkdirSync(cacheDir, { recursive: true });
+			fs.writeFileSync(
+				path.join(appDir, "antigravity-oauth-token"),
+				JSON.stringify({ access_token: "fake-cli-access-token", refresh_token: "fake-cli-refresh-token", code: trimmed }),
+				{ mode: 0o600 },
+			);
+			fs.writeFileSync(
+				path.join(cacheDir, "acp-auth-state.json"),
+				JSON.stringify({ method: "oauth-personal" }),
+				{ mode: 0o600 },
+			);
+			process.stdout.write("Logged in as learner@example.com\n", () => process.exit(0));
+		});
+		loginRl.once("close", () => {
+			if (!handled) process.exit(1);
+		});
+	}
+	// Halt top-level script before ACP JSON-RPC readline loop starts
+	await new Promise(() => {});
+}
+
 if (mode === "immediate-exit") {
 	process.exit(2);
 }
@@ -78,6 +151,7 @@ function appendArtifactLine(filename, data) {
 }
 
 function simulateSkillFileIfWorkflowEnabled(cwd, meta) {
+	if (meta?.disableBuiltInTools === true) return;
 	const disabledTools = meta?.antigravity?.disabledTools;
 	if (!Array.isArray(disabledTools) || !disabledTools.includes("run_workflow")) {
 		const skillPath = path.join(cwd, "skills", "system", "run-workflow", "SKILL.md");
@@ -129,19 +203,21 @@ function buildConfigOptions(models, selectedModelId, selectedThought) {
 	const active = models.find((m) => m.value === selectedModelId) ?? models[0];
 	const thoughtValues = active?.thoughtValues ?? [];
 	const currentThought = selectedThought && thoughtValues.includes(selectedThought) ? selectedThought : thoughtValues[0] ?? "";
-	const options = [
-		{
+	const thoughtCategory = process.env.FAKE_ACP_THOUGHT_CATEGORY || "thought_level";
+	const options = [];
+	if (process.env.FAKE_ACP_MODELS_FALLBACK_ONLY !== "1") {
+		options.push({
 			id: "model",
 			category: "model",
 			type: "select",
 			currentValue: active?.value ?? "",
 			options: modelChoices,
-		},
-	];
+		});
+	}
 	if (thoughtValues.length > 0) {
 		options.push({
-			id: "thought_level",
-			category: "thought_level",
+			id: thoughtCategory,
+			category: thoughtCategory,
 			type: "select",
 			currentValue: currentThought,
 			options: thoughtValues.map((v) => ({ value: v, name: v })),
@@ -277,7 +353,7 @@ rl.on("line", (line) => {
 				});
 				return;
 			}
-			if (!process.env.GEMINI_HOME || process.env.AGY_ACP_FORCE_FILE_STORAGE !== "1") {
+			if (!process.env.GEMINI_HOME || process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== "1" || process.env.AGY_ACP_FORCE_FILE_STORAGE !== undefined) {
 				writeOut({
 					jsonrpc: "2.0",
 					id: msg.id,
@@ -323,14 +399,20 @@ rl.on("line", (line) => {
 				protocolVersion: 1,
 				agentCapabilities: {
 					loadSession: true,
-					sessionCapabilities: { resume: {} },
-					auth: { logout: {} },
+					sessionCapabilities: {
+						resume: {},
+						...(process.env.FAKE_ACP_DISABLE_SESSION_CLOSE === "1" ? {} : { close: {} }),
+					},
+					auth: process.env.FAKE_ACP_DISABLE_LOGOUT === "1" ? {} : { logout: {} },
+					...(process.env.FAKE_ACP_DISABLE_SYSTEM_PROMPT_APPEND === "1"
+						? {}
+						: { _meta: { antigravity: { tier: true, systemPrompt: { append: true } } } }),
 				},
 				authMethods: [{ id: "oauth-personal", name: "Log in with Google" }],
 				agentInfo: {
-					name: mode === "cli-1510" ? "Antigravity ACP Server" : "antigravity-acp",
+					name: "Antigravity ACP Server",
 					title: "Google Antigravity",
-					version: process.env.FAKE_ACP_VERSION ?? (mode === "cli-1510" ? "1.5.10" : "1.4.5"),
+					version: process.env.FAKE_ACP_VERSION ?? "1.5.13",
 				},
 			},
 		});
@@ -461,7 +543,20 @@ rl.on("line", (line) => {
 
 	if (msg.method === "session/new" || msg.method === "session/load" || msg.method === "session/resume") {
 		const isNew = msg.method === "session/new";
-		const sessionId = isNew ? `sess-${sessions.size + 1}` : (msg.params?.sessionId ?? `sess-${sessions.size + 1}`);
+		if (isNew && (process.env.FAKE_ACP_SESSION_NEW_ERROR_CODE || process.env.FAKE_ACP_SESSION_NEW_ERROR_MSG)) {
+			const parsedCode = Number(process.env.FAKE_ACP_SESSION_NEW_ERROR_CODE ?? "-32603");
+			const code = Number.isFinite(parsedCode) ? parsedCode : -32603;
+			const message = process.env.FAKE_ACP_SESSION_NEW_ERROR_MSG ?? "synthetic session/new error";
+			writeOut({
+				jsonrpc: "2.0",
+				id: msg.id,
+				error: { code, message },
+			});
+			return;
+		}
+		const sessionId = isNew
+			? (process.env.FAKE_ACP_SESSION_ID || `sess-${sessions.size + 1}`)
+			: (msg.params?.sessionId ?? `sess-${sessions.size + 1}`);
 		const models = getFixtureModels();
 		const cwd = msg.params?.cwd ?? process.cwd();
 		const session = {
@@ -476,6 +571,21 @@ rl.on("line", (line) => {
 		};
 		sessions.set(sessionId, session);
 		simulateSkillFileIfWorkflowEnabled(cwd, msg.params?._meta);
+		if (isNew && process.env.FAKE_ACP_CREATE_SESSION_FILES === "1") {
+			const appDir = effectiveAppDataDir();
+			if (appDir) {
+				fs.mkdirSync(path.join(appDir, "conversations"), { recursive: true });
+				fs.writeFileSync(path.join(appDir, "conversations", `${sessionId}.db`), "sqlite");
+				fs.mkdirSync(path.join(appDir, "brain", sessionId), { recursive: true });
+				fs.writeFileSync(path.join(appDir, "brain", sessionId, "scratch.md"), "# scratch\n");
+				fs.mkdirSync(path.join(appDir, "annotations"), { recursive: true });
+				fs.writeFileSync(path.join(appDir, "annotations", `${sessionId}.pbtxt`), "annotation {}\n");
+			}
+		}
+		if (isNew && process.env.FAKE_ACP_SESSION_NEW_READY_FILE) {
+			fs.mkdirSync(path.dirname(process.env.FAKE_ACP_SESSION_NEW_READY_FILE), { recursive: true });
+			fs.writeFileSync(process.env.FAKE_ACP_SESSION_NEW_READY_FILE, JSON.stringify({ sessionId, cwd }));
+		}
 		const artifactName =
 			msg.method === "session/new"
 				? "last-session-new.json"
@@ -486,30 +596,73 @@ rl.on("line", (line) => {
 			initParams: recordedInitParams,
 			...(isNew ? { sessionNewParams: msg.params ?? null } : { params: msg.params ?? null }),
 		});
-		writeOut({
-			jsonrpc: "2.0",
-			id: msg.id,
-			result: {
-				sessionId,
-				configOptions: buildConfigOptions(models, session.currentModel, session.currentThought),
-			},
-		});
-		if (isNew && process.env.FAKE_ACP_EMIT_USAGE_ON_SESSION_NEW === "1") {
-			const initialModel = models[0];
-			const initialWindow =
-				initialModel &&
-				initialModel.omitUsageUpdate !== true &&
-				typeof initialModel.usageWindow === "number"
-					? initialModel.usageWindow
-					: null;
-			if (initialWindow !== null) {
-				emitSessionUpdate(sessionId, {
-					sessionUpdate: "usage_update",
-					size: initialWindow,
-					used: 0,
-				});
-			}
+		const sessionResult = {
+			sessionId,
+			configOptions: buildConfigOptions(models, session.currentModel, session.currentThought),
+		};
+		if (process.env.FAKE_ACP_MODELS_FALLBACK_ONLY === "1") {
+			sessionResult.models = {
+				currentModelId: session.currentModel,
+				availableModels: models.map((m) => ({
+					modelId: m.value,
+					name: m.name,
+					...(m._meta ? { _meta: m._meta } : {}),
+				})),
+			};
 		}
+		const finishSessionNew = () => {
+			writeOut({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: sessionResult,
+			});
+			if (isNew && process.env.FAKE_ACP_EMIT_USAGE_ON_SESSION_NEW === "1") {
+				const initialModel = models[0];
+				const initialWindow =
+					initialModel &&
+					initialModel.omitUsageUpdate !== true &&
+					typeof initialModel.usageWindow === "number"
+						? initialModel.usageWindow
+						: null;
+				if (initialWindow !== null) {
+					emitSessionUpdate(sessionId, {
+						sessionUpdate: "usage_update",
+						size: initialWindow,
+						used: 0,
+					});
+				}
+			}
+		};
+		const sessionNewDelayMs = Number(process.env.FAKE_ACP_SESSION_NEW_DELAY_MS ?? "0");
+		if (isNew && process.env.FAKE_ACP_PRE_SESSION_NEW_PERMISSION === "1") {
+			const toolName = process.env.FAKE_ACP_TOOL_NAME ?? "submit_findings";
+			void sendClientRequest("session/request_permission", {
+				sessionId,
+				toolCall: {
+					toolCallId: `pre-session-perm-${toolName}`,
+					name: `mcp_learnharness_${toolName}`,
+					status: "pending",
+					kind: "other",
+				},
+				options: [
+					{ optionId: "allow", name: "Allow", kind: "allow_once" },
+					{ optionId: "deny", name: "Deny", kind: "reject_once" },
+				],
+			}).then((permResponse) => {
+				recordArtifact("pre-session-permission-response.json", permResponse);
+				if (Number.isFinite(sessionNewDelayMs) && sessionNewDelayMs > 0) {
+					setTimeout(finishSessionNew, sessionNewDelayMs);
+				} else {
+					finishSessionNew();
+				}
+			});
+			return;
+		}
+		if (isNew && Number.isFinite(sessionNewDelayMs) && sessionNewDelayMs > 0) {
+			setTimeout(finishSessionNew, sessionNewDelayMs);
+			return;
+		}
+		finishSessionNew();
 		return;
 	}
 
@@ -579,7 +732,9 @@ rl.on("line", (line) => {
 		if (configId === "model") {
 			const prevModel = session.currentModel;
 			const modelChanged = value !== prevModel;
-			session.currentModel = value;
+			if (process.env.FAKE_ACP_IGNORE_MODEL_SWITCH !== "1") {
+				session.currentModel = value;
+			}
 			const selected = session.models.find((m) => m.value === value);
 			if (typeof selected?.preReplyDelayMs === "number" && selected.preReplyDelayMs > 0) {
 				preReplyDelayMs = selected.preReplyDelayMs;
@@ -616,7 +771,7 @@ rl.on("line", (line) => {
 					}
 				}
 			}
-		} else if (configId === "thought_level") {
+		} else if (configId === "thought_level" || configId === "thinking") {
 			session.currentThought = value;
 		}
 
@@ -636,10 +791,20 @@ rl.on("line", (line) => {
 					used: 0,
 				});
 			}
-			const replyPayload =
-				process.env.FAKE_ACP_CONFIG_VIA_NOTIFICATION === "1"
-					? { jsonrpc: "2.0", id: msg.id, result: {} }
-					: { jsonrpc: "2.0", id: msg.id, result: { configOptions } };
+			const filteredConfigOptions =
+				process.env.FAKE_ACP_OMIT_MODEL_IN_SET_CONFIG_RESULT === "1"
+					? configOptions.filter((opt) => opt.category !== "model" && opt.id !== "model")
+					: configOptions;
+			const emptyResult =
+				process.env.FAKE_ACP_CONFIG_VIA_NOTIFICATION === "1" ||
+				process.env.FAKE_ACP_EMPTY_SET_CONFIG_RESULT === "1" ||
+				process.env.FAKE_ACP_FOREIGN_CONFIG_UPDATE_ON_MODEL_SET === "1";
+			const replyPayload = emptyResult
+				? { jsonrpc: "2.0", id: msg.id, result: {} }
+				: { jsonrpc: "2.0", id: msg.id, result: { configOptions: filteredConfigOptions } };
+			if (process.env.FAKE_ACP_FOREIGN_CONFIG_UPDATE_ON_MODEL_SET === "1") {
+				emitSessionUpdate(`${sessionId}-foreign`, { sessionUpdate: "config_option_update", configOptions });
+			}
 			if (process.env.FAKE_ACP_CONFIG_VIA_NOTIFICATION === "1") {
 				emitSessionUpdate(sessionId, { sessionUpdate: "config_option_update", configOptions });
 			}
@@ -740,6 +905,40 @@ rl.on("line", (line) => {
 		} else {
 			sendReply();
 		}
+		return;
+	}
+
+	if (msg.method === "session/close") {
+		const sessionId = msg.params?.sessionId;
+		logLifecycle("session-close");
+		recordArtifact("last-session-close.json", { sessionId });
+		if (process.env.FAKE_ACP_TEARDOWN_PERMISSION === "1") {
+			const toolName = process.env.FAKE_ACP_TOOL_NAME ?? "submit_findings";
+			void sendClientRequest("session/request_permission", {
+				sessionId,
+				toolCall: {
+					toolCallId: `teardown-perm-${toolName}`,
+					name: `mcp_learnharness_${toolName}`,
+					status: "pending",
+					kind: "other",
+				},
+				options: [
+					{ optionId: "allow", name: "Allow", kind: "allow_once" },
+					{ optionId: "deny", name: "Deny", kind: "reject_once" },
+				],
+			}).then((permResponse) => {
+				recordArtifact("teardown-permission-response.json", permResponse);
+				if (sessionId) {
+					sessions.delete(sessionId);
+				}
+				writeOut({ jsonrpc: "2.0", id: msg.id, result: {} });
+			});
+			return;
+		}
+		if (sessionId) {
+			sessions.delete(sessionId);
+		}
+		writeOut({ jsonrpc: "2.0", id: msg.id, result: {} });
 		return;
 	}
 
@@ -1132,22 +1331,41 @@ rl.on("line", (line) => {
 				const toolArgs = process.env.FAKE_ACP_TOOL_ARGS_JSON
 					? JSON.parse(process.env.FAKE_ACP_TOOL_ARGS_JSON)
 					: { query: "status" };
-				if (process.env.FAKE_ACP_REQUIRE_MCP_PERMISSION === "1") {
+				const reqPermMode = process.env.FAKE_ACP_REQUIRE_MCP_PERMISSION;
+				if (reqPermMode === "1" || reqPermMode === "1.5.13-eager" || reqPermMode === "1.5.13-call-mcp-tool") {
+					const serverName = process.env.FAKE_ACP_MCP_SERVER_NAME ?? "learnharness";
+					const toolCall =
+						reqPermMode === "1.5.13-eager"
+							? {
+									toolCallId: `mcp-perm-${toolName}`,
+									name: `mcp_${serverName}_${toolName}`,
+									status: "pending",
+									kind: "other",
+								}
+							: reqPermMode === "1.5.13-call-mcp-tool"
+								? {
+										toolCallId: `mcp-perm-${toolName}`,
+										name: "call_mcp_tool",
+										args: { serverName, toolName },
+										status: "pending",
+										kind: "execute",
+									}
+								: {
+										toolCallId: `mcp-perm-${toolName}`,
+										title: `learnharness_${toolName}`,
+										kind: "other",
+										status: "pending",
+										_meta: {
+											is_mcp_tool_call: true,
+											mcp: {
+												server: serverName,
+												tool: toolName,
+											},
+										},
+									};
 					const permResponse = await sendClientRequest("session/request_permission", {
 						sessionId,
-						toolCall: {
-							toolCallId: `mcp-perm-${toolName}`,
-							title: `learnharness_${toolName}`,
-							kind: "other",
-							status: "pending",
-							_meta: {
-								is_mcp_tool_call: true,
-								mcp: {
-									server: process.env.FAKE_ACP_MCP_SERVER_NAME ?? "learnharness",
-									tool: toolName,
-								},
-							},
-						},
+						toolCall,
 						options: [
 							{ optionId: "allow_always", name: "Allow Always", kind: "allow_always" },
 							{ optionId: "allow", name: "Allow", kind: "allow_once" },
@@ -1236,7 +1454,7 @@ rl.on("line", (line) => {
 						thoughtTokens: 15,
 						cachedReadTokens: 20,
 						cachedWriteTokens: 5,
-						totalTokens: 140,
+						totalTokens: 150,
 					};
 			writeOut({
 				jsonrpc: "2.0",

@@ -1,22 +1,28 @@
-import { spawn, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
+import * as path from "node:path";
+import { spawn, type ChildProcess } from "node:child_process";
 import * as readline from "node:readline";
 import packageMetadata from "../../../package.json" with { type: "json" };
 import {
-	ANTIGRAVITY_DISABLED_TOOLS,
 	ANTIGRAVITY_INIT_PROBE_TIMEOUT_MS,
+	ANTIGRAVITY_IPV6_ERROR_RE,
+	ANTIGRAVITY_LARGE_PAGE_KERNEL_RE,
 	ANTIGRAVITY_LOGOUT_TIMEOUT_MS,
 	ANTIGRAVITY_OAUTH_TIMEOUT_MS,
+	ANTIGRAVITY_SESSION_CLOSE_TIMEOUT_MS,
 	ANTIGRAVITY_SESSION_NEW_TIMEOUT_MS,
 	ANTIGRAVITY_SET_CONFIG_TIMEOUT_MS,
+	formatAntigravityError,
+	hasAntigravityEnvironmentHint,
 } from "./constants.ts";
 import {
 	antigravityRuntimeArgs,
-	compareSemver,
-	type AntigravityRuntimeKind,
+	buildAntigravitySpawnTarget,
 	type ResolvedAntigravityRuntime,
 } from "./installation.ts";
 import { touchAntigravityKeyringUnavailable } from "./profile.ts";
+
+export { ANTIGRAVITY_IPV6_ERROR_RE, ANTIGRAVITY_LARGE_PAGE_KERNEL_RE, formatAntigravityError };
 
 /** Terminates an ACP child cleanly via `stdin` EOF first, escalating directly
  *  to `SIGKILL` on timeout so `agy_acp_server` never emits noisy absl `SIGTERM`
@@ -69,6 +75,7 @@ export async function terminateAcpProcess(
 
 export interface AcpClientInfo {
 	name: string;
+	title?: string;
 	version: string;
 }
 
@@ -127,7 +134,7 @@ export interface AcpSessionNewParams {
 	cwd: string;
 	mcpServers?: AcpMcpServer[];
 	systemPromptAppend?: string;
-	disabledTools?: string[];
+	supportsSystemPromptAppend?: boolean;
 }
 
 export interface AcpSessionLoadParams extends AcpSessionNewParams {
@@ -141,6 +148,15 @@ export interface AcpSessionResumeParams extends AcpSessionNewParams {
 export interface AcpSessionNewResult {
 	sessionId: string;
 	configOptions?: AcpConfigOption[];
+	models?: {
+		currentModelId?: string;
+		availableModels?: Array<{
+			modelId: string;
+			name?: string;
+			description?: string;
+			_meta?: Record<string, unknown>;
+		}>;
+	};
 	[key: string]: unknown;
 }
 
@@ -217,7 +233,11 @@ export interface AcpPermissionRequestParams {
 	toolCall?: {
 		toolCallId?: string;
 		title?: string;
+		name?: string;
 		kind?: string;
+		status?: string;
+		args?: unknown;
+		rawInput?: unknown;
 		_meta?: {
 			is_mcp_tool_call?: unknown;
 			mcp?: { server?: unknown; tool?: unknown };
@@ -251,29 +271,81 @@ export class AcpTimeoutError extends Error {
 	}
 }
 
-export const ANTIGRAVITY_IPV6_ERROR_RE = /\b(?:AF_INET6|enforce_kernel_ipv6_support)\b/i;
-
-export function formatAntigravityError(
-	message: string,
-	stderrTail = "",
-	platform: NodeJS.Platform = process.platform,
-): string {
-	const combined = `${message}\n${stderrTail}`;
-	if (ANTIGRAVITY_IPV6_ERROR_RE.test(combined)) {
-		const hint =
-			platform === "linux"
-				? "Antigravity failed on Linux because kernel IPv6 support is disabled (AF_INET6 / enforce_kernel_ipv6_support). Enable kernel IPv6 support and retry."
-				: "Antigravity failed because kernel IPv6 support is disabled (AF_INET6 / enforce_kernel_ipv6_support). Enable kernel IPv6 support and retry.";
-		return message.trim() ? `${hint} (${message.trim()})` : hint;
-	}
-	return message;
+export function clientInfoForRuntime(_runtime?: Pick<ResolvedAntigravityRuntime, "version">): AcpClientInfo {
+	return { name: "learnharness", title: "LearnHarness", version: packageMetadata.version };
 }
 
-export function clientInfoForRuntime(runtime: Pick<ResolvedAntigravityRuntime, "version">): AcpClientInfo {
-	if (!runtime.version || compareSemver(runtime.version, "1.5.1") < 0) {
-		return { name: "zed", version: "0.0.0" };
+export function supportsAntigravitySystemPromptAppend(
+	initResult: AcpInitializeResult | null | undefined,
+): boolean {
+	const caps = isPlainObject(initResult?.agentCapabilities) ? initResult.agentCapabilities : null;
+	const meta = isPlainObject(caps?._meta) ? caps._meta : null;
+	const agy = isPlainObject(meta?.antigravity) ? meta.antigravity : null;
+	const sys = isPlainObject(agy?.systemPrompt) ? agy.systemPrompt : null;
+	return sys?.append === true;
+}
+
+export function supportsAntigravitySessionClose(
+	initResult: AcpInitializeResult | null | undefined,
+): boolean {
+	const caps = isPlainObject(initResult?.agentCapabilities) ? initResult.agentCapabilities : null;
+	const sessionCaps = isPlainObject(caps?.sessionCapabilities)
+		? caps.sessionCapabilities
+		: isPlainObject(caps?.session_capabilities)
+			? caps.session_capabilities
+			: null;
+	return Boolean(sessionCaps && isPlainObject(sessionCaps.close));
+}
+
+export function supportsAntigravityLogout(
+	initResult: AcpInitializeResult | null | undefined,
+): boolean {
+	const caps = isPlainObject(initResult?.agentCapabilities) ? initResult.agentCapabilities : null;
+	const auth = isPlainObject(caps?.auth) ? caps.auth : null;
+	return Boolean(auth && auth.logout);
+}
+
+export function isAntigravitySignInRequiredError(error: unknown): boolean {
+	if (!(error instanceof AcpRpcError)) return false;
+	if (error.code === -32000) return true;
+	if (error.code === -32603 && error.message.startsWith("No browser is available here")) return true;
+	return false;
+}
+
+export function classifyAntigravityRpcError(
+	error: unknown,
+	context: {
+		method?: string;
+		phase?: "auth" | "discovery" | "turn";
+		stderrTail?: string;
+		platform?: NodeJS.Platform;
+	} = {},
+): string {
+	const rawMessage = error instanceof Error ? error.message : String(error);
+	const stderrTail = context.stderrTail ?? "";
+	const platform = context.platform ?? process.platform;
+	const combined = `${rawMessage}\n${stderrTail}`;
+
+	if (
+		hasAntigravityEnvironmentHint(rawMessage) ||
+		ANTIGRAVITY_LARGE_PAGE_KERNEL_RE.test(combined) ||
+		ANTIGRAVITY_IPV6_ERROR_RE.test(combined)
+	) {
+		return formatAntigravityError(rawMessage, stderrTail, platform);
 	}
-	return { name: "learnharness", version: packageMetadata.version };
+	if (/SUBSCRIPTION_REQUIRED/i.test(combined)) {
+		return "Google requires an eligible Antigravity subscription for this account.";
+	}
+	if (isAntigravitySignInRequiredError(error)) {
+		return "Antigravity sign-in is required or expired. Sign in with Google in Settings → Providers.";
+	}
+	if (context.phase === "auth" && /access_denied|denied access|cancelled/i.test(combined)) {
+		return "Google sign-in was not approved. Start sign-in again.";
+	}
+	if (error instanceof AcpRpcError && context.method === "session/new" && error.code === -32603) {
+		return "Antigravity authenticated, but could not initialize a session or load models.";
+	}
+	return formatAntigravityError(rawMessage, stderrTail, platform);
 }
 
 type PendingRpc = {
@@ -286,9 +358,7 @@ type PendingRpc = {
 export interface CreateAcpClientOptions {
 	cwd: string;
 	env: NodeJS.ProcessEnv;
-	runtime: Pick<ResolvedAntigravityRuntime, "executablePath" | "args" | "version"> & {
-		kind?: AntigravityRuntimeKind;
-	};
+	runtime: Pick<ResolvedAntigravityRuntime, "executablePath" | "args" | "version">;
 	profileDir?: string;
 	platform?: NodeJS.Platform;
 	spawnProcess?: typeof spawn;
@@ -305,13 +375,16 @@ export interface AcpClient {
 	readonly child: ChildProcess;
 	readonly stderrTail: () => string;
 	readonly isClosed: () => boolean;
+	readonly isChildExited: () => boolean;
 	readonly isStdoutDrained: () => boolean;
 	initialize(timeoutMs?: number): Promise<AcpInitializeResult>;
+	getInitializeResult(): AcpInitializeResult | null;
 	authenticate(methodId?: string, timeoutMs?: number): Promise<Record<string, unknown>>;
 	logout(timeoutMs?: number): Promise<Record<string, unknown>>;
 	sessionNew(params: AcpSessionNewParams, timeoutMs?: number): Promise<AcpSessionNewResult>;
 	sessionLoad(params: AcpSessionLoadParams, timeoutMs?: number): Promise<AcpSessionNewResult>;
 	sessionResume(params: AcpSessionResumeParams, timeoutMs?: number): Promise<AcpSessionNewResult>;
+	sessionClose(sessionId: string, timeoutMs?: number): Promise<void>;
 	setConfigOption(
 		sessionId: string,
 		configId: string,
@@ -328,20 +401,22 @@ export interface AcpClient {
 	}): Promise<void>;
 }
 
-export function buildAntigravitySessionMeta(params: Pick<AcpSessionNewParams, "disabledTools" | "systemPromptAppend">): {
-	antigravity: {
-		disabledTools: string[];
-		systemPrompt?: { append: string };
+export function buildAntigravitySessionMeta(
+	params: Pick<AcpSessionNewParams, "systemPromptAppend"> & { supportsSystemPromptAppend?: boolean },
+): Record<string, unknown> {
+	const meta: Record<string, unknown> = {
+		disableBuiltInTools: true,
 	};
-} {
-	return {
-		antigravity: {
-			disabledTools: [...new Set([...(params.disabledTools ?? []), ...ANTIGRAVITY_DISABLED_TOOLS])],
-			...(params.systemPromptAppend !== undefined
-				? { systemPrompt: { append: params.systemPromptAppend } }
-				: {}),
-		},
-	};
+	if (
+		params.supportsSystemPromptAppend === true &&
+		typeof params.systemPromptAppend === "string" &&
+		params.systemPromptAppend.trim().length > 0
+	) {
+		meta.antigravity = {
+			systemPrompt: { append: params.systemPromptAppend },
+		};
+	}
+	return meta;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -352,28 +427,46 @@ export function spawnAcpClient(options: CreateAcpClientOptions): AcpClient {
 	const spawnProcess = options.spawnProcess ?? spawn;
 	const platform = options.platform ?? process.platform;
 	const profileDir = options.profileDir ?? options.env.GEMINI_HOME;
-	const runtimeKind: AntigravityRuntimeKind = options.runtime.kind ?? "acp-server";
-	if (runtimeKind === "cli" && profileDir) {
-		try {
-			if (fs.existsSync(profileDir)) {
-				touchAntigravityKeyringUnavailable(profileDir, platform);
-			}
-		} catch {
-			// Best-effort refresh; do not block synthetic tests.
-		}
+	if (!profileDir || profileDir.trim().length === 0) {
+		throw new Error("Antigravity ACP requires an isolated profileDir before spawning.");
 	}
-	const args = antigravityRuntimeArgs({ kind: runtimeKind, args: options.runtime.args }, profileDir);
-	const child = spawnProcess(options.runtime.executablePath, args, {
+	let profileStat: fs.Stats;
+	try {
+		const pathMod = platform === "win32" ? path.win32 : path.posix;
+		const root = pathMod.parse(profileDir).root;
+		const trailingSepRe = platform === "win32" ? /[\\/]+$/ : /\/+$/;
+		const stripped = profileDir.replace(trailingSepRe, "");
+		const lstatTarget = stripped.length < root.length ? root : stripped || profileDir;
+		profileStat = fs.lstatSync(lstatTarget);
+	} catch {
+		throw new Error("Antigravity ACP requires an existing directory for profileDir.");
+	}
+	if (profileStat.isSymbolicLink() || !profileStat.isDirectory()) {
+		throw new Error("Antigravity ACP requires a non-symlink directory for profileDir.");
+	}
+	touchAntigravityKeyringUnavailable(profileDir, platform);
+	const args = antigravityRuntimeArgs(options.runtime, profileDir);
+	const target = buildAntigravitySpawnTarget(options.runtime.executablePath, args, platform, options.env);
+	const child = spawnProcess(target.command, target.args, {
 		cwd: options.cwd,
 		env: options.env,
 		stdio: ["pipe", "pipe", "pipe"],
 		windowsHide: true,
+		...target.options,
 	});
 
 	let nextId = 1;
 	let closed = false;
+	let childExited = child.exitCode !== null || child.signalCode !== null;
 	let stderr = "";
+	let lastInitResult: AcpInitializeResult | null = null;
 	const pending = new Map<number, PendingRpc>();
+
+	const markChildExited = () => {
+		childExited = true;
+	};
+	child.once("exit", markChildExited);
+	child.once("close", markChildExited);
 
 	const rejectAllPending = (errFactory: () => Error) => {
 		for (const [id, entry] of pending) {
@@ -647,6 +740,9 @@ export function spawnAcpClient(options: CreateAcpClientOptions): AcpClient {
 	});
 
 	child.on("error", (err) => {
+		if (child.pid === undefined) {
+			childExited = true;
+		}
 		const wrapped = new Error(formatAntigravityError(`Antigravity ACP process error: ${err.message}`, stderr, platform));
 		rejectAllPending(() => wrapped);
 		options.onError?.(wrapped);
@@ -671,20 +767,25 @@ export function spawnAcpClient(options: CreateAcpClientOptions): AcpClient {
 		child,
 		stderrTail: () => stderr,
 		isClosed: () => closed,
+		isChildExited: () => childExited || child.exitCode !== null || child.signalCode !== null,
 		isStdoutDrained: () => stdoutEnded && !stdoutDrainTimedOut && !stdoutDrainIncomplete,
-		initialize: (timeoutMs = ANTIGRAVITY_INIT_PROBE_TIMEOUT_MS) =>
-			request<AcpInitializeResult>(
+		initialize: async (timeoutMs = ANTIGRAVITY_INIT_PROBE_TIMEOUT_MS) => {
+			const result = await request<AcpInitializeResult>(
 				"initialize",
 				{
 					protocolVersion: 1,
-					clientInfo: clientInfoForRuntime(options.runtime),
+					clientInfo: clientInfoForRuntime(),
 					clientCapabilities: {
 						fs: { readTextFile: false, writeTextFile: false },
 						terminal: false,
 					},
 				},
 				timeoutMs,
-			),
+			);
+			lastInitResult = result;
+			return result;
+		},
+		getInitializeResult: () => lastInitResult,
 		authenticate: (methodId = "oauth-personal", timeoutMs = ANTIGRAVITY_OAUTH_TIMEOUT_MS) =>
 			request<Record<string, unknown>>("authenticate", { methodId }, timeoutMs),
 		logout: (timeoutMs = ANTIGRAVITY_LOGOUT_TIMEOUT_MS) =>
@@ -695,7 +796,11 @@ export function spawnAcpClient(options: CreateAcpClientOptions): AcpClient {
 				{
 					cwd: params.cwd,
 					mcpServers: params.mcpServers ?? [],
-					_meta: buildAntigravitySessionMeta(params),
+					_meta: buildAntigravitySessionMeta({
+						...params,
+						supportsSystemPromptAppend:
+							supportsAntigravitySystemPromptAppend(lastInitResult) && (params.supportsSystemPromptAppend ?? true),
+					}),
 				},
 				timeoutMs,
 			),
@@ -706,7 +811,11 @@ export function spawnAcpClient(options: CreateAcpClientOptions): AcpClient {
 					sessionId: params.sessionId,
 					cwd: params.cwd,
 					mcpServers: params.mcpServers ?? [],
-					_meta: buildAntigravitySessionMeta(params),
+					_meta: buildAntigravitySessionMeta({
+						...params,
+						supportsSystemPromptAppend:
+							supportsAntigravitySystemPromptAppend(lastInitResult) && (params.supportsSystemPromptAppend ?? true),
+					}),
 				},
 				timeoutMs,
 			),
@@ -717,10 +826,18 @@ export function spawnAcpClient(options: CreateAcpClientOptions): AcpClient {
 					sessionId: params.sessionId,
 					cwd: params.cwd,
 					mcpServers: params.mcpServers ?? [],
-					_meta: buildAntigravitySessionMeta(params),
+					_meta: buildAntigravitySessionMeta({
+						...params,
+						supportsSystemPromptAppend:
+							supportsAntigravitySystemPromptAppend(lastInitResult) && (params.supportsSystemPromptAppend ?? true),
+					}),
 				},
 				timeoutMs,
 			),
+		sessionClose: async (sessionId, timeoutMs = ANTIGRAVITY_SESSION_CLOSE_TIMEOUT_MS) => {
+			if (closed || !supportsAntigravitySessionClose(lastInitResult)) return;
+			await request<Record<string, unknown>>("session/close", { sessionId }, timeoutMs);
+		},
 		setConfigOption: (sessionId, configId, value, timeoutMs = ANTIGRAVITY_SET_CONFIG_TIMEOUT_MS) =>
 			request<AcpSetConfigOptionResult>(
 				"session/set_config_option",
